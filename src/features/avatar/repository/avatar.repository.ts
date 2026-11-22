@@ -8,6 +8,7 @@ import {
   RepositoryWriteException,
 } from '../../../common/exceptions/repository-exceptions.js';
 import { AvatarCreateType } from '../types/avatar-create.type.js';
+import { TransactionContext } from '../../../base/infrastructure/repository/typeorm/transaction-context.js';
 
 type AvatarRepositoryContract = Omit<
   IBaseRepository<Avatar, never, AvatarCreateType>,
@@ -19,11 +20,18 @@ export class AvatarRepository implements AvatarRepositoryContract {
   constructor(
     @InjectRepository(Avatar)
     private readonly avatarRepository: Repository<Avatar>,
+    private readonly transactionContext: TransactionContext,
   ) {}
+
+  protected get repository(): Repository<Avatar> {
+    const manager = this.transactionContext.getManager();
+
+    return manager ? manager.getRepository(Avatar) : this.avatarRepository;
+  }
 
   public async getById(id: string): Promise<Avatar | null> {
     try {
-      return await this.avatarRepository.findOneBy({
+      return await this.repository.findOneBy({
         id,
         deletedAt: IsNull(),
       });
@@ -34,7 +42,7 @@ export class AvatarRepository implements AvatarRepositoryContract {
 
   public async getUserAvatars(userId: string): Promise<[Avatar[], number]> {
     try {
-      return await this.avatarRepository.findAndCount({
+      return await this.repository.findAndCount({
         where: { userId, deletedAt: IsNull() },
       });
     } catch (e) {
@@ -44,8 +52,8 @@ export class AvatarRepository implements AvatarRepositoryContract {
 
   public async create(data: AvatarCreateType): Promise<Avatar> {
     try {
-      const avatar = this.avatarRepository.create(data);
-      return await this.avatarRepository.save(avatar);
+      const avatar = this.repository.create(data);
+      return await this.repository.save(avatar);
     } catch (e) {
       throw new RepositoryWriteException(e);
     }
@@ -53,7 +61,7 @@ export class AvatarRepository implements AvatarRepositoryContract {
 
   public async deleteOneById(id: string): Promise<boolean> {
     try {
-      const deleteResult = await this.avatarRepository.softDelete(id);
+      const deleteResult = await this.repository.softDelete(id);
       return !!deleteResult.affected;
     } catch (e) {
       throw new RepositoryWriteException(e);
@@ -62,7 +70,7 @@ export class AvatarRepository implements AvatarRepositoryContract {
 
   public async hardDelete(id: string): Promise<boolean> {
     try {
-      const deleteResult = await this.avatarRepository.delete(id);
+      const deleteResult = await this.repository.delete(id);
       return !!deleteResult.affected;
     } catch (e) {
       throw new RepositoryWriteException(e);
@@ -75,7 +83,7 @@ export class AvatarRepository implements AvatarRepositoryContract {
     cursor?: string,
   ): Promise<Avatar[]> {
     try {
-      return await this.avatarRepository.find({
+      return await this.repository.find({
         where: {
           deletedAt: LessThan(cutoffDate),
           ...(cursor ? { id: MoreThan(cursor) } : {}),
@@ -93,7 +101,7 @@ export class AvatarRepository implements AvatarRepositoryContract {
 
   public async testingDeleteAllRecords(): Promise<boolean> {
     try {
-      const deleteResult = await this.avatarRepository.deleteAll();
+      const deleteResult = await this.repository.deleteAll();
       return !!deleteResult.affected;
     } catch (e) {
       throw new RepositoryWriteException(e);

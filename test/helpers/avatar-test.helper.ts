@@ -24,6 +24,20 @@ export async function uploadAvatarTestHelper(
   return response.body;
 }
 
+export async function uploadAvatarAndReturnResponseTestHelper(
+  app: INestApplication,
+  accessToken: string,
+  fileName: string,
+) {
+  return await request(app.getHttpServer())
+    .post('/api/v1/avatars/upload')
+    .set('Authorization', `Bearer ${accessToken}`)
+    .attach('file', testImage, {
+      filename: fileName,
+      contentType: 'image/png',
+    });
+}
+
 export async function uploadMultipleAvatarsTestHelper(
   app: INestApplication,
   accessToken: string,

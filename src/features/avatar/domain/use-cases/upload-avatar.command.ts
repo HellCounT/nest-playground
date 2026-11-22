@@ -44,21 +44,31 @@ export class UploadAvatarHandler implements ICommandHandler<UploadAvatarCommand>
   async execute(command: UploadAvatarCommand): Promise<Avatar> {
     const { userId, file } = command;
 
+    const newAvatarId = uuidv4();
+
     this.logger.debug(
       { userId, fileSize: file.size },
       'Starting avatar upload',
     );
 
-    const newAvatarId = uuidv4();
     const uploadedFile = await this.fileService.uploadFile({
       file,
       folder: AVATARS_FOLDER_NAME,
       name: newAvatarId,
     });
 
+    this.logger.debug(
+      { userId, avatarId: newAvatarId },
+      'Avatar upload completed',
+    );
+
     try {
       const newAvatar = await this.transactionManager.run(async () => {
+        this.logger.debug({ userId }, 'DB: waiting for user lock');
+
         const user = await this.userRepository.getByIdForUpdate(userId);
+
+        this.logger.debug({ userId }, 'DB: user lock acquired');
 
         if (!user) {
           this.logger.warn(
@@ -78,6 +88,8 @@ export class UploadAvatarHandler implements ICommandHandler<UploadAvatarCommand>
           throw new AvatarsMaximumAmountAchievedException();
         }
 
+        this.logger.debug('DB: creating avatar');
+
         return await this.avatarRepository.create({
           id: newAvatarId,
           fileName: uploadedFile.path,
@@ -92,7 +104,7 @@ export class UploadAvatarHandler implements ICommandHandler<UploadAvatarCommand>
 
       return newAvatar;
     } catch (error) {
-      this.logger.error(
+      this.logger.warn(
         { err: error, userId, avatarId: newAvatarId },
         'Avatar entry creation failed, removing uploaded file',
       );

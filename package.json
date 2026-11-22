@@ -19,7 +19,9 @@
     "test:watch": "vitest",
     "test:cov": "cross-env NODE_ENV=development vitest run --coverage",
     "test:debug": "cross-env NODE_ENV=development vitest --inspect-brk --no-file-parallelism",
-    "test:e2e": "cross-env NODE_ENV=development vitest run --config ./vitest.config.e2e.ts",
+    "test:e2e": "cross-env NODE_ENV=development vitest run --config ./vitest.config.e2e.ts --no-file-parallelism",
+    "test:e2e:avatar": "cross-env NODE_ENV=development vitest run test/avatar.e2e-spec.ts --config ./vitest.config.e2e.ts",
+    "test:e2e:avatar-cleanup": "cross-env NODE_ENV=development vitest run test/avatar-cleanup.e2e-spec.ts --config ./vitest.config.e2e.ts",
     "prepare": "husky install",
     "pre-commit": "lint-staged"
   },
