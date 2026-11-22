@@ -35,6 +35,7 @@ export const domainExceptionStatusMap: Record<string, HttpStatus> = {
   MONEY_CREDIT_FAILED: HttpStatus.CONFLICT,
   INVALID_IDEMPOTENCY_KEY: HttpStatus.BAD_REQUEST,
   IDEMPOTENCY_KEY_CONFLICT: HttpStatus.CONFLICT,
+  UNKNOWN_JOB_NAME: HttpStatus.NOT_ACCEPTABLE,
 };
 
 export class UserNotFoundException extends DomainException {
@@ -187,5 +188,11 @@ export class InvalidIdempotencyKeyException extends DomainException {
 export class IdempotencyKeyConflictException extends DomainException {
   constructor() {
     super('Idempotency key conflict', 'IDEMPOTENCY_KEY_CONFLICT');
+  }
+}
+
+export class UnknownJobNameException extends DomainException {
+  constructor() {
+    super('Unknown job name', 'UNKNOWN_JOB_NAME');
   }
 }

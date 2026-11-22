@@ -4,10 +4,13 @@ import { AvatarRepository } from '../../repository/avatar.repository.js';
 import { IFileService } from '../../../../providers/files/files.adapter.js';
 import { AvatarCleanupResult } from '../api/dto/avatar-cleanup-result.dto.js';
 import { AppConfigService } from '../../../../config/app-config.service.js';
+import { AvatarDeletePayload } from '../types/avatar-delete-payload.type.js';
+import { AvatarCleanupService } from './avatar-cleanup.service.js';
 
 @Injectable()
 export class AvatarCleanupExecutorService {
   constructor(
+    private readonly avatarCleanupService: AvatarCleanupService,
     private readonly avatarRepository: AvatarRepository,
     private readonly configService: AppConfigService,
     private readonly fileService: IFileService,
@@ -27,8 +30,7 @@ export class AvatarCleanupExecutorService {
       'Avatar cleanup cutoff',
     );
 
-    let deletedFilesCount: number = 0;
-    let failedFilesCount: number = 0;
+    let enqueuedCount: number = 0;
 
     let currentBatch = await this.avatarRepository.findExpiredAvatars(
       cutoffDate,
@@ -39,17 +41,19 @@ export class AvatarCleanupExecutorService {
 
     while (currentBatch.length > 0) {
       for (const a of currentBatch) {
+        const payload = {
+          avatarId: a.id,
+          fileName: a.fileName,
+        };
         try {
-          await this.fileService.removeFile({ path: a.fileName });
-          await this.avatarRepository.hardDelete(a.id);
-          this.logger.debug({ avatarId: a.id }, 'Avatar deleted successfully');
-          deletedFilesCount++;
+          await this.avatarCleanupService.enqueueAvatarDeletion(payload);
+          enqueuedCount++;
         } catch (e) {
-          this.logger.warn(
-            { err: e, avatarId: a.id },
-            'Avatar deletion failed',
+          this.logger.error(
+            { err: e, payload: payload },
+            'Failed to enqueue avatar deletion',
           );
-          failedFilesCount++;
+          throw e;
         }
       }
       if (currentBatch.length === batchSize) {
@@ -65,9 +69,12 @@ export class AvatarCleanupExecutorService {
     }
 
     return {
-      processed: deletedFilesCount + failedFilesCount,
-      deleted: deletedFilesCount,
-      failed: failedFilesCount,
+      enqueued: enqueuedCount,
     };
+  }
+
+  async deleteAvatar(payload: AvatarDeletePayload): Promise<void> {
+    await this.fileService.removeFile({ path: payload.fileName });
+    await this.avatarRepository.hardDelete(payload.avatarId);
   }
 }

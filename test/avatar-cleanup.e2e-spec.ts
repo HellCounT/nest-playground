@@ -18,6 +18,11 @@ import { HeadObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import { S3_CLIENT } from '../src/providers/files/s3/constants/s3-client.token.js';
 import { AppConfigService } from '../src/config/app-config.service.js';
 import { AvatarCleanupResult } from '../src/features/avatar/avatar-cleanup/api/dto/avatar-cleanup-result.dto.js';
+import { Queue, QueueEvents } from 'bullmq';
+import { getQueueToken } from '@nestjs/bullmq';
+import { AVATAR_DELETE_JOB_NAME } from '../src/features/avatar/avatar-cleanup/constants/avatar-job-names.constant.js';
+import { v4 as uuidv4 } from 'uuid';
+import { AvatarDeletePayload } from '../src/features/avatar/avatar-cleanup/types/avatar-delete-payload.type.js';
 
 describe('Avatar Cleanup (e2e)', () => {
   let app: INestApplication;
@@ -120,14 +125,25 @@ describe('Avatar Cleanup (e2e)', () => {
   it('Should successfully delete all expired avatars', async () => {
     const executionResult = await executor.cleanup();
 
-    const testAvatar0 = await avatarTypeOrmRepo.findOne({
-      where: { id: testAvatars[0].id },
-      withDeleted: true,
-    });
-    const testAvatar1 = await avatarTypeOrmRepo.findOne({
-      where: { id: testAvatars[1].id },
-      withDeleted: true,
-    });
+    expect(executionResult.enqueued).toBe(2);
+
+    await vi.waitFor(
+      async () => {
+        const testAvatar0 = await avatarTypeOrmRepo.findOne({
+          where: { id: testAvatars[0].id },
+          withDeleted: true,
+        });
+        const testAvatar1 = await avatarTypeOrmRepo.findOne({
+          where: { id: testAvatars[1].id },
+          withDeleted: true,
+        });
+
+        expect(testAvatar0).toBeNull();
+        expect(testAvatar1).toBeNull();
+      },
+      { timeout: 5_000, interval: 100 },
+    );
+
     const testAvatar2 = await avatarTypeOrmRepo.findOne({
       where: { id: testAvatars[2].id },
       withDeleted: true,
@@ -137,13 +153,10 @@ describe('Avatar Cleanup (e2e)', () => {
       withDeleted: true,
     });
 
-    expect(testAvatar0).toBeNull();
-    expect(testAvatar1).toBeNull();
     expect(testAvatar2).not.toBeNull();
     expect(testAvatar2?.deletedAt).not.toBeNull();
     expect(testAvatar3).not.toBeNull();
     expect(testAvatar3?.deletedAt).toBeNull();
-    expect(executionResult).toEqual({ processed: 2, deleted: 2, failed: 0 });
 
     const command0 = new HeadObjectCommand({
       Bucket: appConfig.storageBucketName,
@@ -182,14 +195,17 @@ describe('Avatar Cleanup (e2e)', () => {
     await expect(s3Client.send(command3)).resolves.toBeDefined();
   });
 
-  it('Should return one failed avatar deletion in result', async () => {
+  it('Should retry avatar deletion after temporary MinIO failure', async () => {
     let executionResult: AvatarCleanupResult;
     const originalRemoveFile = fileService.removeFile.bind(fileService);
     const removeFileSpy = vi.spyOn(fileService, 'removeFile');
 
+    let failedOnce = false;
+
     try {
       removeFileSpy.mockImplementation(async (dto) => {
-        if (dto.path === testAvatars[0].fileName) {
+        if (dto.path === testAvatars[0].fileName && !failedOnce) {
+          failedOnce = true;
           throw new Error('Avatar deletion failure simulation');
         } else {
           await originalRemoveFile(dto);
@@ -198,83 +214,98 @@ describe('Avatar Cleanup (e2e)', () => {
 
       executionResult = await executor.cleanup();
 
-      expect(removeFileSpy).toHaveBeenCalledWith({
-        path: testAvatars[0].fileName,
+      expect(executionResult).toEqual({
+        enqueued: 2,
       });
 
-      expect(executionResult).toEqual({
-        processed: 2,
-        deleted: 1,
-        failed: 1,
+      await vi.waitFor(
+        async () => {
+          const testAvatar0 = await avatarTypeOrmRepo.findOne({
+            where: { id: testAvatars[0].id },
+            withDeleted: true,
+          });
+          const testAvatar1 = await avatarTypeOrmRepo.findOne({
+            where: { id: testAvatars[1].id },
+            withDeleted: true,
+          });
+
+          expect(testAvatar0).toBeNull();
+          expect(testAvatar1).toBeNull();
+        },
+        { timeout: 20_000, interval: 100 },
+      );
+
+      expect(
+        removeFileSpy.mock.calls.filter(
+          ([dto]) => dto.path === testAvatars[0].fileName,
+        ),
+      ).toHaveLength(2);
+
+      expect(failedOnce).toBe(true);
+
+      const testAvatar2 = await avatarTypeOrmRepo.findOne({
+        where: { id: testAvatars[2].id },
+        withDeleted: true,
       });
+      const testAvatar3 = await avatarTypeOrmRepo.findOne({
+        where: { id: testAvatars[3].id },
+        withDeleted: true,
+      });
+
+      expect(testAvatar2).not.toBeNull();
+      expect(testAvatar2?.deletedAt).not.toBeNull();
+      expect(testAvatar3).not.toBeNull();
+      expect(testAvatar3?.deletedAt).toBeNull();
+
+      const command0 = new HeadObjectCommand({
+        Bucket: appConfig.storageBucketName,
+        Key: testAvatars[0].fileName,
+      });
+
+      const command1 = new HeadObjectCommand({
+        Bucket: appConfig.storageBucketName,
+        Key: testAvatars[1].fileName,
+      });
+
+      const command2 = new HeadObjectCommand({
+        Bucket: appConfig.storageBucketName,
+        Key: testAvatars[2].fileName,
+      });
+
+      const command3 = new HeadObjectCommand({
+        Bucket: appConfig.storageBucketName,
+        Key: testAvatars[3].fileName,
+      });
+
+      await expect(s3Client.send(command0)).rejects.toMatchObject({
+        $metadata: {
+          httpStatusCode: 404,
+        },
+      });
+
+      await expect(s3Client.send(command1)).rejects.toMatchObject({
+        $metadata: {
+          httpStatusCode: 404,
+        },
+      });
+
+      await expect(s3Client.send(command2)).resolves.toBeDefined();
+
+      await expect(s3Client.send(command3)).resolves.toBeDefined();
     } finally {
       removeFileSpy.mockRestore();
     }
-
-    const testAvatar0 = await avatarTypeOrmRepo.findOne({
-      where: { id: testAvatars[0].id },
-      withDeleted: true,
-    });
-    const testAvatar1 = await avatarTypeOrmRepo.findOne({
-      where: { id: testAvatars[1].id },
-      withDeleted: true,
-    });
-    const testAvatar2 = await avatarTypeOrmRepo.findOne({
-      where: { id: testAvatars[2].id },
-      withDeleted: true,
-    });
-    const testAvatar3 = await avatarTypeOrmRepo.findOne({
-      where: { id: testAvatars[3].id },
-      withDeleted: true,
-    });
-
-    expect(testAvatar0).not.toBeNull();
-    expect(testAvatar1).toBeNull();
-    expect(testAvatar2).not.toBeNull();
-    expect(testAvatar2?.deletedAt).not.toBeNull();
-    expect(testAvatar3).not.toBeNull();
-    expect(testAvatar3?.deletedAt).toBeNull();
-
-    const command0 = new HeadObjectCommand({
-      Bucket: appConfig.storageBucketName,
-      Key: testAvatars[0].fileName,
-    });
-
-    const command1 = new HeadObjectCommand({
-      Bucket: appConfig.storageBucketName,
-      Key: testAvatars[1].fileName,
-    });
-
-    const command2 = new HeadObjectCommand({
-      Bucket: appConfig.storageBucketName,
-      Key: testAvatars[2].fileName,
-    });
-
-    const command3 = new HeadObjectCommand({
-      Bucket: appConfig.storageBucketName,
-      Key: testAvatars[3].fileName,
-    });
-
-    await expect(s3Client.send(command0)).resolves.toBeDefined();
-
-    await expect(s3Client.send(command1)).rejects.toMatchObject({
-      $metadata: {
-        httpStatusCode: 404,
-      },
-    });
-
-    await expect(s3Client.send(command2)).resolves.toBeDefined();
-
-    await expect(s3Client.send(command3)).resolves.toBeDefined();
-  });
+  }, 15_000);
 
   it('Should continue cleanup when avatar database deletion fails', async () => {
+    let failedOnce = false;
     let executionResult: AvatarCleanupResult;
     const originalHardDelete = avatarRepo.hardDelete.bind(avatarRepo);
     const hardDeleteSpy = vi.spyOn(avatarRepo, 'hardDelete');
     try {
       hardDeleteSpy.mockImplementation(async (id) => {
-        if (id === testAvatars[0].id) {
+        if (id === testAvatars[0].id && !failedOnce) {
+          failedOnce = true;
           throw new Error('Repository failure simulation');
         } else {
           return await originalHardDelete(id);
@@ -283,79 +314,192 @@ describe('Avatar Cleanup (e2e)', () => {
 
       executionResult = await executor.cleanup();
 
-      expect(hardDeleteSpy).toHaveBeenCalledWith(testAvatars[0].id);
+      expect(executionResult).toEqual({
+        enqueued: 2,
+      });
 
-      expect(executionResult).toEqual({ processed: 2, deleted: 1, failed: 1 });
+      await vi.waitFor(
+        async () => {
+          const testAvatar0 = await avatarTypeOrmRepo.findOne({
+            where: { id: testAvatars[0].id },
+            withDeleted: true,
+          });
+          const testAvatar1 = await avatarTypeOrmRepo.findOne({
+            where: { id: testAvatars[1].id },
+            withDeleted: true,
+          });
+
+          expect(testAvatar0).toBeNull();
+          expect(testAvatar1).toBeNull();
+        },
+        {
+          timeout: 20_000,
+          interval: 100,
+        },
+      );
+
+      const callsForAvatar0 = hardDeleteSpy.mock.calls.filter(
+        ([id]) => id === testAvatars[0].id,
+      );
+      expect(callsForAvatar0).toHaveLength(2);
+      expect(failedOnce).toBe(true);
+
+      const testAvatar2 = await avatarTypeOrmRepo.findOne({
+        where: { id: testAvatars[2].id },
+        withDeleted: true,
+      });
+      const testAvatar3 = await avatarTypeOrmRepo.findOne({
+        where: { id: testAvatars[3].id },
+        withDeleted: true,
+      });
+
+      expect(testAvatar2).not.toBeNull();
+      expect(testAvatar2?.deletedAt).not.toBeNull();
+      expect(testAvatar3).not.toBeNull();
+      expect(testAvatar3?.deletedAt).toBeNull();
+
+      const command0 = new HeadObjectCommand({
+        Bucket: appConfig.storageBucketName,
+        Key: testAvatars[0].fileName,
+      });
+
+      const command1 = new HeadObjectCommand({
+        Bucket: appConfig.storageBucketName,
+        Key: testAvatars[1].fileName,
+      });
+
+      const command2 = new HeadObjectCommand({
+        Bucket: appConfig.storageBucketName,
+        Key: testAvatars[2].fileName,
+      });
+
+      const command3 = new HeadObjectCommand({
+        Bucket: appConfig.storageBucketName,
+        Key: testAvatars[3].fileName,
+      });
+
+      await expect(s3Client.send(command0)).rejects.toMatchObject({
+        $metadata: {
+          httpStatusCode: 404,
+        },
+      });
+
+      await expect(s3Client.send(command1)).rejects.toMatchObject({
+        $metadata: {
+          httpStatusCode: 404,
+        },
+      });
+
+      await expect(s3Client.send(command2)).resolves.toBeDefined();
+
+      await expect(s3Client.send(command3)).resolves.toBeDefined();
     } finally {
       hardDeleteSpy.mockRestore();
     }
+  }, 20_000);
 
-    const testAvatar0 = await avatarTypeOrmRepo.findOne({
-      where: { id: testAvatars[0].id },
-      withDeleted: true,
-    });
-    const testAvatar1 = await avatarTypeOrmRepo.findOne({
-      where: { id: testAvatars[1].id },
-      withDeleted: true,
-    });
-    const testAvatar2 = await avatarTypeOrmRepo.findOne({
-      where: { id: testAvatars[2].id },
-      withDeleted: true,
-    });
-    const testAvatar3 = await avatarTypeOrmRepo.findOne({
-      where: { id: testAvatars[3].id },
-      withDeleted: true,
-    });
+  it('Should retry failed avatar deletion and then complete', async () => {
+    const queue = app.get<Queue>(getQueueToken('avatar-cleanup'));
 
-    expect(testAvatar0).not.toBeNull();
-    expect(testAvatar1).toBeNull();
-    expect(testAvatar2).not.toBeNull();
-    expect(testAvatar2?.deletedAt).not.toBeNull();
-    expect(testAvatar3).not.toBeNull();
-    expect(testAvatar3?.deletedAt).toBeNull();
-
-    const command0 = new HeadObjectCommand({
-      Bucket: appConfig.storageBucketName,
-      Key: testAvatars[0].fileName,
-    });
-
-    const command1 = new HeadObjectCommand({
-      Bucket: appConfig.storageBucketName,
-      Key: testAvatars[1].fileName,
-    });
-
-    const command2 = new HeadObjectCommand({
-      Bucket: appConfig.storageBucketName,
-      Key: testAvatars[2].fileName,
-    });
-
-    const command3 = new HeadObjectCommand({
-      Bucket: appConfig.storageBucketName,
-      Key: testAvatars[3].fileName,
-    });
-
-    await expect(s3Client.send(command0)).rejects.toMatchObject({
-      $metadata: {
-        httpStatusCode: 404,
+    const queueEvents = new QueueEvents('avatar-cleanup', {
+      connection: {
+        host: appConfig.redisHost,
+        port: appConfig.redisPort,
       },
     });
 
-    await expect(s3Client.send(command1)).rejects.toMatchObject({
-      $metadata: {
-        httpStatusCode: 404,
+    await queueEvents.waitUntilReady();
+
+    const payload: AvatarDeletePayload = {
+      avatarId: testAvatars[0].id,
+      fileName: testAvatars[0].fileName,
+    };
+
+    const deleteSpy = vi
+      .spyOn(executor, 'deleteAvatar')
+      .mockRejectedValueOnce(new Error('Simulated MinIO failure'))
+      .mockResolvedValueOnce(undefined);
+
+    try {
+      const job = await queue.add(AVATAR_DELETE_JOB_NAME, payload, {
+        jobId: uuidv4(),
+        attempts: 2,
+        backoff: { type: 'fixed', delay: 500 },
+      });
+
+      await job.waitUntilFinished(queueEvents, 10_000);
+
+      const finishedJob = await queue.getJob(job.id!);
+
+      expect(deleteSpy).toHaveBeenCalledTimes(2);
+
+      expect(deleteSpy).toHaveBeenNthCalledWith(1, payload);
+      expect(deleteSpy).toHaveBeenNthCalledWith(2, payload);
+
+      expect(finishedJob?.attemptsMade).toBe(2);
+      expect(await finishedJob?.getState()).toBe('completed');
+
+      console.log({
+        jobId: job.id,
+        attemptsMade: finishedJob?.attemptsMade,
+        state: await finishedJob?.getState(),
+      });
+    } finally {
+      deleteSpy.mockRestore();
+      await queueEvents.close();
+    }
+  });
+
+  it('Should fail avatar deletion after all unsuccessful retries', async () => {
+    const queue = app.get<Queue>(getQueueToken('avatar-cleanup'));
+
+    const queueEvents = new QueueEvents('avatar-cleanup', {
+      connection: {
+        host: appConfig.redisHost,
+        port: appConfig.redisPort,
       },
     });
 
-    await expect(s3Client.send(command2)).resolves.toBeDefined();
+    const deleteSpy = vi
+      .spyOn(executor, 'deleteAvatar')
+      .mockRejectedValue(new Error('Simulated permanent MinIO failure'));
 
-    await expect(s3Client.send(command3)).resolves.toBeDefined();
+    try {
+      await queueEvents.waitUntilReady();
 
-    executionResult = await executor.cleanup();
+      const payload: AvatarDeletePayload = {
+        avatarId: testAvatars[0].id,
+        fileName: testAvatars[0].fileName,
+      };
 
-    expect(executionResult).toEqual({
-      processed: 1,
-      deleted: 1,
-      failed: 0,
-    });
+      const job = await queue.add(AVATAR_DELETE_JOB_NAME, payload, {
+        jobId: uuidv4(),
+        attempts: 3,
+        backoff: { type: 'fixed', delay: 200 },
+      });
+
+      await expect(job.waitUntilFinished(queueEvents, 10_000)).rejects.toThrow(
+        'Simulated permanent MinIO failure',
+      );
+
+      const finishedJob = await queue.getJob(job.id!);
+
+      expect(deleteSpy).toHaveBeenCalledTimes(3);
+      expect(finishedJob?.attemptsMade).toBe(3);
+      expect(await finishedJob?.getState()).toBe('failed');
+      expect(finishedJob?.failedReason).toContain(
+        'Simulated permanent MinIO failure',
+      );
+
+      console.log({
+        jobId: job.id,
+        attemptsMade: finishedJob?.attemptsMade,
+        state: await finishedJob?.getState(),
+        failedReason: finishedJob?.failedReason,
+      });
+    } finally {
+      deleteSpy.mockRestore();
+      await queueEvents.close();
+    }
   });
 });
